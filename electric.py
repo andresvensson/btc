@@ -1,8 +1,7 @@
 import os.path
-import sys
-from datetime import datetime, timedelta
+import requests
+from datetime import datetime, timedelta, timezone
 import pymysql
-from nordpool import elspot
 import logging
 
 import secret as s
@@ -85,53 +84,145 @@ class GetSpot:
 
         return
 
+
     def get_data(self):
         self.data['api_call'] = None
+
         try:
-            prices_spot = elspot.Prices(currency='SEK')
-            self.data['api_call'] = prices_spot.hourly(areas=['SE3'])
-            logging.info("Got data from online api")
+            url = "https://spotwatts.com/api/v1/se3/tomorrow.json"
+
+            try:
+                response = requests.get(url, timeout=15)
+
+                if response.status_code == 404:
+                    logging.info("Tomorrow's electricity prices are not published yet.")
+                    print("Tomorrow's prices are not available yet. Try again after 13:00.")
+                    self.data['api_call'] = False
+
+                else:
+                    response.raise_for_status()
+                    raw_data = response.json()
+                    self.data['api_call'] = raw_data
+
+            except requests.RequestException as e:
+                logging.exception("Could not retrieve electricity prices")
+                print(f"Could not retrieve electricity prices. Error:\n{e}")
+                self.data['api_call'] = False
+
+            # Verify the response
+            if raw_data.get('zone') != 'SE3':
+                raise ValueError("Unexpected electricity price area")
+
+            if raw_data.get('currency') != 'SEK':
+                raise ValueError("Unexpected electricity price currency")
+
+            #hourly_data = raw_data.get('hours')
+            interval_data = raw_data.get('intervals')
+
+            if not interval_data:
+                raise ValueError("No 15-minute prices returned by API")
+
+            values = []
+
+            for interval in interval_data:
+                values.append({
+                    'start': datetime.fromisoformat(
+                        interval['start']
+                    ).astimezone(timezone.utc),
+
+                    'end': datetime.fromisoformat(
+                        interval['end']
+                    ).astimezone(timezone.utc),
+
+                    'value': float(interval['price']) * 1000
+                })
+
+            # Preserve the structure expected by the rest of the application
+            self.data['api_call'] = {
+                'updated': datetime.now(timezone.utc),
+                'currency': 'SEK',
+                'areas': {
+                    'SE3': {
+                        'values': values
+                    }
+                }
+            }
+
+            logging.info(
+                f"Got {len(values)} hourly prices from Spotwatts"
+            )
+
+            print("--------- Spotwatts response ---------")
+            print("Area: SE3")
+            print("Date:", raw_data['date'])
+            print("Currency:", raw_data['currency'])
+            print("Unit: SEK/MWh (converted)")
+            print("Number of hours:", len(values))
+            print(self.data['api_call'])
+            print("--------- End response ---------")
+
         except Exception as e:
-            msg = f"could not connect to NordPool server. Error:\n{e}"
+            msg = f"Could not retrieve electricity prices. Error:\n{e}"
             logging.exception(msg)
             print(msg)
             self.data['api_call'] = False
 
         if self.data['api_call']:
+
             updated = self.data['api_call']['updated']
+
             try:
                 h, u, p, d = s.sql()
                 db = pymysql.connect(host=h, user=u, passwd=p, db=d)
                 cursor = db.cursor()
 
-                v = self.data['api_call']['areas']['SE3']
+                v = self.data['api_call']['areas']['SE3']['values']
 
-                for x in v['values']:
+                for x in v:
                     columns = []
                     values = []
+
                     for y in x:
                         columns.append(y)
                         values.append(x[y])
+
                     columns.append('updated')
                     values.append(updated)
 
-                    sql = 'INSERT INTO NordPool (' + ', '.join(columns) + ') VALUES (' + (
-                            '%s, ' * (len(columns) - 1)) + '%s)'
+                    sql = (
+                            'INSERT INTO NordPool (' +
+                            ', '.join(columns) +
+                            ') VALUES (' +
+                            ('%s, ' * (len(columns) - 1)) + '%s)'
+                    )
 
                     cursor.execute(str(sql), tuple(values))
+
                 db.commit()
 
                 self.data['lastrowid'] = cursor.lastrowid
+
+                cursor.close()
                 db.close()
 
                 print("End. Last row id:", self.data['lastrowid'])
 
-                # if not receipt or new rows don´t add up, raise exception (compare last row with receipt)
-                if self.data['lastrowid'] == self.data['db_lastrowid'] + 24:
-                    logging.info("New values are added to database")
+                # Verify that all hourly prices were inserted
+                expected_rows = len(v)
+
+                if self.data['lastrowid'] == (
+                        self.data['db_lastrowid'] + expected_rows
+                ):
+                    logging.info(
+                        f"Successfully added {expected_rows} hourly prices"
+                    )
                 else:
-                    logging.exception("Added values do not match. Check database entries (did not add 24 rows)")
-                    raise ValueError("Did not add 24 rows")
+                    logging.exception(
+                        "Added values do not match expected row count"
+                    )
+                    raise ValueError(
+                        f"Did not add {expected_rows} rows"
+                    )
 
             except ValueError as e:
                 logging.exception(f"ValueError:\n{e}")
@@ -140,10 +231,13 @@ class GetSpot:
             except pymysql.Error as e:
                 logging.exception(f"Error storing data to database:\n{e}")
                 self.handle_data = False
+
             return
+
         else:
-            logging.warning("Has no data to save.. Exit")
+            logging.warning("Has no data to save. Exit")
             self.handle_data = False
+
         return
 
 
