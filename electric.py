@@ -38,7 +38,7 @@ def GetSpot():
         print("--------- database response ---------")
         for x in data:
             print(f"{x}: {data[x]}")
-            print("end of data dict print")
+        print("....end of data dict print")
 
     # db structure: data['db_data']
     # value_id:", val[0],
@@ -50,17 +50,18 @@ def GetSpot():
 
     if not data['error']:
         # if logic here. Get today? Get tomorrows?
-        logging.debug(f"start: {data['db_data'][2]} < ts: {data['timestamp']}")
-        if data['db_data'][2] < data['timestamp']:
+        latest = data['db_data'][3]
+        logging.debug(f"latest in DB: {latest} < ts now: {data['timestamp']}")
+        if data['db_data'][3] < data['timestamp']:
             data['api_period'] = "today"
-            logging.info(f"DB has old data ({data['db_data'][2]}), Call api for {data['api_period']}s data")
+            logging.info(f"DB has old data ({latest}), Call api for {data['api_period']}s data")
             get_data(data, url_today)
             data = check_data()
 
         # trigger for new data: time now +24 +2 hours, older than last updated record from database
         data['deadline'] = data['db_data'][5] + timedelta(days=1, hours=2)
-        latest = data['db_data'][3]
-        logging.debug(f"latest: {latest} < dl: {data['deadline']}")
+
+        logging.debug(f"latest in DB: {latest} < dl: {data['deadline']}")
 
         if latest < data['deadline']:
 
@@ -83,7 +84,7 @@ def check_data() -> dict:
         db = pymysql.connect(host=h, user=u, passwd=p, db=d)
         cursor = db.cursor()
 
-        sql = "SELECT * FROM NordPool ORDER BY value_id DESC"
+        sql = "SELECT * FROM NordPool_test ORDER BY value_id DESC"
         #sql = "SELECT * FROM NordPool_test ORDER BY value_id DESC"
 
         cursor.execute(sql)
@@ -230,7 +231,7 @@ def verify(raw_data, data):
                 values.append(updated)
 
                 sql = (
-                        'INSERT INTO NordPool (' +
+                        'INSERT INTO NordPool_test (' +
                         ', '.join(columns) +
                         ') VALUES (' +
                         ('%s, ' * (len(columns) - 1)) + '%s)'
