@@ -3,8 +3,15 @@ import requests
 from datetime import datetime, timedelta, timezone
 import pymysql
 import logging
+import pickle
 
 import secret as s
+
+
+# TODO
+# push to git
+# 2027-01-01
+
 
 
 # in case of stand-alone run
@@ -12,233 +19,265 @@ developing = s.settings()
 # path for local database
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# CFG
+url_today = "https://spotwatts.com/api/v1/se3/today.json"
+url_tomorrow = "https://spotwatts.com/api/v1/se3/tomorrow.json"
 
-class GetSpot:
-    """Determine if new electric prices should be appended to database"""
-    def __init__(self) -> None:
-        logging.info("electric.GetSpot started")
-        self.data = {'ts_code': datetime.now()}
-        self.msg = str
 
-        # main loop
-        self.handle_data = True
-        while self.handle_data:
-            # got relevant data?
-            self.data['fresh'] = False
-            self.check_data()
+def GetSpot():
+    logging.info("electric.GetSpot started")
 
-            # Need to get tomorrow's data?
-            if self.data['fresh']:
-                self.handle_data = False
+    # check status
+    # do nothing or,
+    #   get data: now? +24h?
 
-            else:
-                self.get_data()
-                print("Refill remote db (NordPol)")
+    # Get database data
+    data = check_data()
 
-        if developing:
-            print("Developing mode - Print data:")
-            for x in self.data:
-                print(x, ":", self.data[x])
+    if developing:
+        print("--------- database response ---------")
+        for x in data:
+            print(f"{x}: {data[x]}")
+            print("end of data dict print")
+
+    # db structure: data['db_data']
+    # value_id:", val[0],
+    # "ts_db:", val[1],
+    # "start", val[2],
+    # "end:", val[3],
+    # "value", val[4],
+    # "updated", val[5])
+
+    if not data['error']:
+        # if logic here. Get today? Get tomorrows?
+        logging.debug(f"start: {data['db_data'][2]} < ts: {data['timestamp']}")
+        if data['db_data'][2] < data['timestamp']:
+            data['api_period'] = "today"
+            logging.info(f"DB has old data ({data['db_data'][2]}), Call api for {data['api_period']}s data")
+            get_data(data, url_today)
+            data = check_data()
+
+        # trigger for new data: time now +24 +2 hours, older than last updated record from database
+        data['deadline'] = data['db_data'][5] + timedelta(days=1, hours=2)
+        latest = data['db_data'][3]
+        logging.debug(f"latest: {latest} < dl: {data['deadline']}")
+
+        if latest < data['deadline']:
+
+            data['api_period'] = "tomorrow"
+            logging.info(f"Call api for {data['api_period']}s data")
+            get_data(data, url_tomorrow)
+
         else:
             pass
+    else:
+        pass
 
-        logging.info("End of electric stats")
 
-    def check_data(self):
-        self.data['db_data'] = None
+def check_data() -> dict:
+    data = dict()
+    data['error'] = True
+    data['timestamp'] = datetime.now()
+    try:
+        h, u, p, d = s.sql()
+        db = pymysql.connect(host=h, user=u, passwd=p, db=d)
+        cursor = db.cursor()
+
+        sql = "SELECT * FROM NordPool ORDER BY value_id DESC"
+        #sql = "SELECT * FROM NordPool_test ORDER BY value_id DESC"
+
+        cursor.execute(sql)
+        data['db_data'] = cursor.fetchone()
+        cursor.close()
+        logging.debug("Made a database query")
+
+        if data['db_data'] is None:
+            # value_id[0], ts_db[1], start[2], end[3], value[4], updated[5]
+            old_date = data['timestamp'] - timedelta(days=2, hours=2)
+            data['db_data'] = (0, data['timestamp'], old_date, old_date, 69, old_date)
+            logging.debug("Database has an empty set, create arbitrary data to trigger api")
+            print("Database had an empty set, create arbitrary data to trigger api")
+
+        data['db_lastrowid'] = data['db_data'][0]
+        logging.debug("Has database values")
+        data['error'] = False
+    except Exception as f:
+        msg = f"could not get data from database. Error:\n{f}"
+        logging.exception(msg)
+        data['error'] = True
+    return data
+
+
+def get_data(data, url):
+    path = f"{data['api_period']}.pkl"
+    data['api_call'] = None
+
+    if os.path.exists(path):
+        logging.debug("SAFE using pickle data")
+        with open(path, "rb") as file:
+            raw_data = pickle.load(file)
+
+    else:
+        try:
+            response = requests.get(url, timeout=15)
+
+            if response.status_code == 404:
+                logging.debug("Tomorrow's electricity prices are not published yet.")
+                data['api_call'] = False
+
+            else:
+                response.raise_for_status()
+                raw_data = response.json()
+                data['api_call'] = raw_data
+                if developing:
+                    pickle.dump(raw_data, open(path, 'wb'))
+                    logging.debug(f"Pickle dump @ {path}")
+                else:
+                    pass
+
+        except requests.RequestException as e:
+            logging.exception("Could not retrieve electricity prices")
+            data['api_call'] = False
+
+    verify(raw_data, data)
+
+
+def verify(raw_data, data):
+    try:
+        # Verify the response
+        if raw_data.get('zone') != 'SE3':
+            raise ValueError("Unexpected electricity price area")
+
+        if raw_data.get('currency') != 'SEK':
+            raise ValueError("Unexpected electricity price currency")
+
+        #hourly_data = raw_data.get('hours')
+        interval_data = raw_data.get('intervals')
+
+        if not interval_data:
+            raise ValueError("No 15-minute prices returned by API")
+
+    except Exception as e:
+        msg = f"Could not retrieve electricity prices. Error:\n{e}"
+        logging.exception(msg)
+        print(msg)
+        data['api_call'] = False
+
+    values = []
+
+    for interval in interval_data:
+        values.append({
+            'start': datetime.fromisoformat(
+                interval['start']
+            ).astimezone(timezone.utc),
+
+            'end': datetime.fromisoformat(
+                interval['end']
+            ).astimezone(timezone.utc),
+
+            'value': float(interval['price']) * 1000
+        })
+
+    data['api_first_time'] = values[:1]
+    data['api_last_time'] = values[:(len(values) -1)]
+
+    # Preserve the structure expected by the rest of the application
+    data['api_call'] = {
+        'updated': datetime.now(timezone.utc),
+        'currency': 'SEK',
+        'areas': {
+            'SE3': {
+                'values': values
+            }
+        }
+    }
+
+    hrs = (len(values) /4)
+    logging.info(
+        f"Got {hrs} hours of prices from Spotwatts"
+    )
+
+    if developing:
+        print("--------- Spotwatts response ---------")
+        print("Area: SE3")
+        print("Date:", raw_data['date'])
+        print("Currency:", raw_data['currency'])
+        print("Unit: SEK/MWh (converted)")
+        print("hours of 15th minutes:", hrs)
+        print(data['api_call'])
+        print("--------- End response ---------")
+
+    if data['api_call']:
+
+        updated = data['api_call']['updated']
 
         try:
             h, u, p, d = s.sql()
             db = pymysql.connect(host=h, user=u, passwd=p, db=d)
             cursor = db.cursor()
 
-            sql = "SELECT * FROM NordPool ORDER BY value_id DESC LIMIT 24"
+            v = data['api_call']['areas']['SE3']['values']
 
-            cursor.execute(sql)
-            self.data['db_data'] = cursor.fetchall()
+            for x in v:
+                columns = []
+                values = []
+
+                for y in x:
+                    columns.append(y)
+                    values.append(x[y])
+
+                columns.append('updated')
+                values.append(updated)
+
+                sql = (
+                        'INSERT INTO NordPool (' +
+                        ', '.join(columns) +
+                        ') VALUES (' +
+                        ('%s, ' * (len(columns) - 1)) + '%s)'
+                )
+
+                cursor.execute(str(sql), tuple(values))
+
+            db.commit()
+
+            data['lastrowid'] = cursor.lastrowid
+
             cursor.close()
-            logging.debug("Fetched the most recent data from database")
-        except Exception as f:
-            msg = f"could not get data from database. Error:\n{f}"
-            logging.exception(msg)
-            self.handle_data = False
+            db.close()
 
-        if self.data['db_data']:
+            # Verify that all hourly prices were inserted
+            expected_rows = len(v)
 
-            self.data['db_updated'] = self.data['db_data'][0][5]
-            self.data['db_lastrowid'] = self.data['db_data'][0][0]
-            # trigger for new data: time now +24 +2 hours, older than last updated record from database
-            self.data['deadline'] = self.data['db_updated'] + timedelta(days=1, hours=2)
+            logging.debug(f"End. Last row id same? data['lastrowid']: {data['lastrowid']} == "
+                          f"data['db_lastrowid']: {data['db_lastrowid']} + expected: "
+                          f"{expected_rows} sum: {data['db_lastrowid'] + expected_rows}")
 
-            # need to get new data?
-            if self.data['ts_code'] > self.data['deadline']:
-                logging.info("Data is old. Time to get new data")
-                self.data['fresh'] = False
+            if data['lastrowid'] == (
+                    data['db_lastrowid'] + expected_rows
+            ):
+                logging.info(
+                    f"Successfully added {expected_rows} hourly prices"
+                )
             else:
-                logging.debug("Data still fresh in database")
-                self.data['fresh'] = True
+                logging.exception(
+                    "Added values do not match expected row count"
+                )
+                raise ValueError(
+                    f"Did not add {expected_rows} rows"
+                )
 
-        else:
-            logging.warning("has no data from database")
-            self.handle_data = False
+        except ValueError as e:
+            logging.exception(f"ValueError:\n{e}")
 
-        return
-
-
-    def get_data(self):
-        self.data['api_call'] = None
-
-        try:
-            url = "https://spotwatts.com/api/v1/se3/tomorrow.json"
-
-            try:
-                response = requests.get(url, timeout=15)
-
-                if response.status_code == 404:
-                    logging.info("Tomorrow's electricity prices are not published yet.")
-                    print("Tomorrow's prices are not available yet. Try again after 13:00.")
-                    self.data['api_call'] = False
-
-                else:
-                    response.raise_for_status()
-                    raw_data = response.json()
-                    self.data['api_call'] = raw_data
-
-            except requests.RequestException as e:
-                logging.exception("Could not retrieve electricity prices")
-                print(f"Could not retrieve electricity prices. Error:\n{e}")
-                self.data['api_call'] = False
-
-            # Verify the response
-            if raw_data.get('zone') != 'SE3':
-                raise ValueError("Unexpected electricity price area")
-
-            if raw_data.get('currency') != 'SEK':
-                raise ValueError("Unexpected electricity price currency")
-
-            #hourly_data = raw_data.get('hours')
-            interval_data = raw_data.get('intervals')
-
-            if not interval_data:
-                raise ValueError("No 15-minute prices returned by API")
-
-            values = []
-
-            for interval in interval_data:
-                values.append({
-                    'start': datetime.fromisoformat(
-                        interval['start']
-                    ).astimezone(timezone.utc),
-
-                    'end': datetime.fromisoformat(
-                        interval['end']
-                    ).astimezone(timezone.utc),
-
-                    'value': float(interval['price']) * 1000
-                })
-
-            # Preserve the structure expected by the rest of the application
-            self.data['api_call'] = {
-                'updated': datetime.now(timezone.utc),
-                'currency': 'SEK',
-                'areas': {
-                    'SE3': {
-                        'values': values
-                    }
-                }
-            }
-
-            logging.info(
-                f"Got {len(values)} hourly prices from Spotwatts"
-            )
-
-            print("--------- Spotwatts response ---------")
-            print("Area: SE3")
-            print("Date:", raw_data['date'])
-            print("Currency:", raw_data['currency'])
-            print("Unit: SEK/MWh (converted)")
-            print("Number of hours:", len(values))
-            print(self.data['api_call'])
-            print("--------- End response ---------")
-
-        except Exception as e:
-            msg = f"Could not retrieve electricity prices. Error:\n{e}"
-            logging.exception(msg)
-            print(msg)
-            self.data['api_call'] = False
-
-        if self.data['api_call']:
-
-            updated = self.data['api_call']['updated']
-
-            try:
-                h, u, p, d = s.sql()
-                db = pymysql.connect(host=h, user=u, passwd=p, db=d)
-                cursor = db.cursor()
-
-                v = self.data['api_call']['areas']['SE3']['values']
-
-                for x in v:
-                    columns = []
-                    values = []
-
-                    for y in x:
-                        columns.append(y)
-                        values.append(x[y])
-
-                    columns.append('updated')
-                    values.append(updated)
-
-                    sql = (
-                            'INSERT INTO NordPool (' +
-                            ', '.join(columns) +
-                            ') VALUES (' +
-                            ('%s, ' * (len(columns) - 1)) + '%s)'
-                    )
-
-                    cursor.execute(str(sql), tuple(values))
-
-                db.commit()
-
-                self.data['lastrowid'] = cursor.lastrowid
-
-                cursor.close()
-                db.close()
-
-                print("End. Last row id:", self.data['lastrowid'])
-
-                # Verify that all hourly prices were inserted
-                expected_rows = len(v)
-
-                if self.data['lastrowid'] == (
-                        self.data['db_lastrowid'] + expected_rows
-                ):
-                    logging.info(
-                        f"Successfully added {expected_rows} hourly prices"
-                    )
-                else:
-                    logging.exception(
-                        "Added values do not match expected row count"
-                    )
-                    raise ValueError(
-                        f"Did not add {expected_rows} rows"
-                    )
-
-            except ValueError as e:
-                logging.exception(f"ValueError:\n{e}")
-                self.handle_data = False
-
-            except pymysql.Error as e:
-                logging.exception(f"Error storing data to database:\n{e}")
-                self.handle_data = False
-
-            return
-
-        else:
-            logging.warning("Has no data to save. Exit")
-            self.handle_data = False
+        except pymysql.Error as e:
+            logging.exception(f"Error storing data to database:\n{e}")
 
         return
+
+    else:
+        logging.warning("Has no data to save. Exit")
+
+    return
 
 
 if __name__ == "__main__":

@@ -4,6 +4,8 @@ main.bakup.py
 main.bakup1.py
 test.py
 
+old_electric.py
+
 database.db
 db_transfer.py
 electric.old.py
