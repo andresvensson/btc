@@ -1,6 +1,7 @@
 import os.path
 import requests
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 import pymysql
 import logging
 import pickle
@@ -27,10 +28,6 @@ url_tomorrow = "https://spotwatts.com/api/v1/se3/tomorrow.json"
 def GetSpot():
     logging.info("electric.GetSpot started")
 
-    # check status
-    # do nothing or,
-    #   get data: now? +24h?
-
     # Get database data
     data = check_data()
 
@@ -48,22 +45,50 @@ def GetSpot():
     # "value", val[4],
     # "updated", val[5])
 
+
+
+
     if not data['error']:
+        TZ = ZoneInfo("Europe/Stockholm")
+
+        now = datetime.now(TZ)
+
+        today_end = datetime.combine(
+            now.date() + timedelta(days=1),
+            time.min,
+            tzinfo=TZ
+        )
+
+        tomorrow_end = today_end + timedelta(days=1)
+
+        publish_time = time(12, 45)
+
+        # Latest interval end timestamp from MariaDB
+        latest_db = data['db_data'][3]
+        latest_db = latest_db.replace(tzinfo=TZ)
+
+        # 2. Tomorrow's prices
+        fetch_tomorrow = (
+                now.time() >= publish_time
+                and (latest_db is None or latest_db < tomorrow_end)
+        )
+
         # if logic here. Get today? Get tomorrows?
-        latest = data['db_data'][3]
-        logging.debug(f"latest in DB: {latest} < ts now: {data['timestamp']}")
-        if data['db_data'][3] < data['timestamp']:
+        logging.debug(f"latest in DB: {latest_db} < ts now: {data['timestamp']}")
+        if latest_db is None or latest_db < min(now, today_end):
             data['api_period'] = "today"
-            logging.info(f"DB has old data ({latest}), Call api for {data['api_period']}s data")
+            logging.info(f"DB has old data ({latest_db}), Call api for {data['api_period']}s data")
             get_data(data, url_today)
             data = check_data()
 
         # trigger for new data: time now +24 +2 hours, older than last updated record from database
         data['deadline'] = data['db_data'][5] + timedelta(days=1, hours=2)
+        latest = data['db_data'][3]
 
-        logging.debug(f"latest in DB: {latest} < dl: {data['deadline']}")
+        logging.debug(f"latest in DB: {latest_db} < dl: {tomorrow_end}")
 
-        if latest < data['deadline']:
+        #if latest < data['deadline']:
+        if fetch_tomorrow:
 
             data['api_period'] = "tomorrow"
             logging.info(f"Call api for {data['api_period']}s data")
@@ -140,7 +165,10 @@ def get_data(data, url):
             logging.exception("Could not retrieve electricity prices")
             data['api_call'] = False
 
-    verify(raw_data, data)
+    if data['api_call']:
+        verify(raw_data, data)
+    else:
+        pass
 
 
 def verify(raw_data, data):
