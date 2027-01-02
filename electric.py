@@ -142,6 +142,7 @@ def get_data(data, url):
         logging.debug("SAFE using pickle data")
         with open(path, "rb") as file:
             raw_data = pickle.load(file)
+        data['api_call'] = raw_data
 
     else:
         try:
