@@ -109,7 +109,7 @@ def check_data() -> dict:
         db = pymysql.connect(host=h, user=u, passwd=p, db=d)
         cursor = db.cursor()
 
-        sql = "SELECT * FROM NordPool_test ORDER BY value_id DESC"
+        sql = "SELECT * FROM NordPool ORDER BY value_id DESC"
         #sql = "SELECT * FROM NordPool_test ORDER BY value_id DESC"
 
         cursor.execute(sql)
@@ -260,7 +260,7 @@ def verify(raw_data, data):
                 values.append(updated)
 
                 sql = (
-                        'INSERT INTO NordPool_test (' +
+                        'INSERT INTO NordPool (' +
                         ', '.join(columns) +
                         ') VALUES (' +
                         ('%s, ' * (len(columns) - 1)) + '%s)'
